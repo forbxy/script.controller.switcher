@@ -104,4 +104,19 @@
             <f8>updatelibrary(music)</f8>
         </keyboard>
     </Music>
+    <!-- 电视直播方向键 -->
+    <FullscreenLiveTV>
+        <keyboard>
+            <up>ChannelUp</up>
+            <down>ChannelDown</down>
+            <left>ActivateWindow(PVROSDChannels)</left>
+            <right>ActivateWindow(PVRChannelGuide)</right>
+        </keyboard>
+        <remote>
+            <up>ChannelUp</up>
+            <down>ChannelDown</down>
+            <left>ActivateWindow(PVROSDChannels)</left>
+            <right>ActivateWindow(PVRChannelGuide)</right>
+        </remote>
+    </FullscreenLiveTV>
 </keymap>
