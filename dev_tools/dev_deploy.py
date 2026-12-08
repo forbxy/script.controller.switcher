@@ -9,7 +9,7 @@ REMOTE=True
 
 ADDON_ID = "script.controller.switcher"
 
-EXCLUDE_DIRS = {".git", ".idea", "__pycache__", ".vscode", "venv", "dist"}
+EXCLUDE_DIRS = {".git", ".github", ".idea", "__pycache__", ".vscode", "venv", "dist"}
 EXCLUDE_FILES = {"dev_deploy.ps1", ".gitignore", ".DS_Store"}
 EXCLUDE_EXTS = {".pyc", ".pyo"}
 

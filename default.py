@@ -56,6 +56,196 @@ def get_evdev_line(filepath):
                 return line
     return None
 
+def get_id_input_patterns(src_hwdb_list):
+    """Extract id-input: match lines from hwdb source files."""
+    patterns = []
+    for path in src_hwdb_list or []:
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                for raw in f:
+                    line = raw.strip()
+                    if line.startswith('id-input:'):
+                        patterns.append(line)
+        except Exception as e:
+            log(f"读取 id-input 匹配规则失败 ({path}): {e}", xbmc.LOGWARNING)
+    return patterns
+
+def find_matching_input_nodes(patterns):
+    """Find connected inputN and eventM sysfs paths matching id-input: patterns."""
+    if not patterns:
+        return [], []
+
+    import fnmatch
+
+    sys_input = '/sys/class/input'
+    if not os.path.isdir(sys_input):
+        return [], []
+
+    bus_map = {'0003': 'usb', '0005': 'bluetooth', '0018': 'i2c'}
+    input_nodes = []
+    event_nodes = []
+
+    for entry in sorted(os.listdir(sys_input)):
+        if not entry.startswith('input') or not entry[5:].isdigit():
+            continue
+        input_path = os.path.realpath(os.path.join(sys_input, entry))
+        try:
+            with open(os.path.join(input_path, 'id', 'bustype'), 'r', encoding='utf-8') as f:
+                bustype = f.read().strip().lower()
+            with open(os.path.join(input_path, 'id', 'vendor'), 'r', encoding='utf-8') as f:
+                vendor = f.read().strip().lower()
+            with open(os.path.join(input_path, 'id', 'product'), 'r', encoding='utf-8') as f:
+                product = f.read().strip().lower()
+            with open(os.path.join(input_path, 'name'), 'r', encoding='utf-8') as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+
+        candidates = []
+        bus_name = bus_map.get(bustype)
+        if bus_name:
+            candidates.append(f"id-input:{bus_name}:v{vendor}p{product}:name:{name}:")
+        try:
+            with open(os.path.join(input_path, 'modalias'), 'r', encoding='utf-8') as f:
+                modalias = f.read().strip()
+            if modalias:
+                candidates.append(f"id-input:modalias:{modalias}")
+        except OSError:
+            pass
+
+        if any(fnmatch.fnmatchcase(cand, pat) for cand in candidates for pat in patterns):
+            input_nodes.append(input_path)
+            try:
+                for child in sorted(os.listdir(input_path)):
+                    if child.startswith('event') and child[5:].isdigit():
+                        event_nodes.append(os.path.realpath(os.path.join(input_path, child)))
+            except OSError:
+                pass
+
+    return input_nodes, event_nodes
+
+def refresh_hwdb(src_hwdb_list=None):
+    """Rebuild hwdb, trigger udev, and reprobe libinput for id-input: devices."""
+    import subprocess
+
+    subprocess.run(['systemd-hwdb', 'update'], check=False)
+    subprocess.run(['udevadm', 'trigger'], check=False)
+
+    patterns = get_id_input_patterns(src_hwdb_list)
+    if not patterns:
+        return
+
+    input_nodes, event_nodes = find_matching_input_nodes(patterns)
+    if not input_nodes and not event_nodes:
+        return
+
+    # Refresh parent inputN and child eventM udev DB properties first.
+    subprocess.run(['udevadm', 'trigger', '--action=change'] + input_nodes + event_nodes, check=False)
+    subprocess.run(['udevadm', 'settle', '--timeout=3'], check=False)
+
+    # libinput only handles add/remove (ignores change) on event* nodes.
+    if event_nodes:
+        subprocess.run(['udevadm', 'trigger', '--action=remove'] + event_nodes, check=False)
+        subprocess.run(['udevadm', 'settle', '--timeout=3'], check=False)
+        subprocess.run(['udevadm', 'trigger', '--action=add'] + event_nodes, check=False)
+        subprocess.run(['udevadm', 'settle', '--timeout=3'], check=False)
+
+def has_pending_bt_zero_id(src_hwdb_list):
+    """Return True if a BT hwdb's target ID is absent while a connected BT input is still 0000:0000."""
+    import re
+
+    bt_targets = set()
+    zero_id_patterns = []
+    evdev_name_patterns = []
+    for path in src_hwdb_list or []:
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                for raw in f:
+                    line = raw.strip()
+                    lower = line.lower()
+                    m = re.match(r'^evdev:input:b0005v([0-9a-f]{4})p([0-9a-f]{4})', lower)
+                    if m:
+                        vid, pid = m.group(1), m.group(2)
+                        if (vid, pid) != ('0000', '0000'):
+                            bt_targets.add((vid, pid))
+                    elif lower.startswith('id-input:bluetooth:v0000p0000:'):
+                        zero_id_patterns.append(line)
+                    elif line.startswith('evdev:name:'):
+                        evdev_name_patterns.append(line)
+        except OSError:
+            continue
+
+    if not bt_targets and not zero_id_patterns:
+        return False
+
+    sys_input = '/sys/class/input'
+    if not os.path.isdir(sys_input):
+        return False
+
+    import fnmatch
+
+    dmi_modalias = ''
+    try:
+        with open('/sys/class/dmi/id/modalias', 'r', encoding='utf-8') as f:
+            dmi_modalias = f.read().strip()
+    except OSError:
+        pass
+
+    connected_bt_ids = set()
+    zero_bt_names = []
+    for entry in os.listdir(sys_input):
+        if not entry.startswith('input') or not entry[5:].isdigit():
+            continue
+        input_dir = os.path.join(sys_input, entry)
+        try:
+            with open(os.path.join(input_dir, 'id', 'bustype'), 'r', encoding='utf-8') as f:
+                bustype = f.read().strip().lower()
+            if bustype != '0005':
+                continue
+            with open(os.path.join(input_dir, 'id', 'vendor'), 'r', encoding='utf-8') as f:
+                vendor = f.read().strip().lower()
+            with open(os.path.join(input_dir, 'id', 'product'), 'r', encoding='utf-8') as f:
+                product = f.read().strip().lower()
+            with open(os.path.join(input_dir, 'name'), 'r', encoding='utf-8') as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        connected_bt_ids.add((vendor, product))
+        if (vendor, product) == ('0000', '0000'):
+            zero_bt_names.append(name)
+
+    if not zero_bt_names:
+        return False
+    if bt_targets and (bt_targets & connected_bt_ids):
+        return False
+    if evdev_name_patterns and any(
+        fnmatch.fnmatchcase(f"evdev:name:{name}:{dmi_modalias}", pat)
+        for name in zero_bt_names
+        for pat in evdev_name_patterns
+    ):
+        return False
+    if zero_id_patterns:
+        return any(
+            fnmatch.fnmatchcase(f"id-input:bluetooth:v0000p0000:name:{name}:", pat)
+            for name in zero_bt_names
+            for pat in zero_id_patterns
+        )
+    return True
+
+def prompt_bt_reconnect_if_needed(src_hwdb_list, remote_name):
+    """Prompt the user to reconnect once if a BT device still has a temporary 0000:0000 ID."""
+    if has_pending_bt_zero_id(src_hwdb_list):
+        xbmcgui.Dialog().ok(
+            "请重连遥控器",
+            f"已加载 {remote_name} 的 hwdb 配置。\n\n"
+            "检测到蓝牙遥控器当前处于首次配对连接（设备 ID 暂为 0000:0000）。\n"
+            "请断开重连一次遥控器（或重启设备），自定义按键映射即可全部生效。"
+        )
+
 def get_unique_backup_path(filepath):
     """Generate a unique backup path without overwriting existing ones."""
     bak_path = filepath + '.bak'
@@ -418,13 +608,13 @@ def deploy_linux(src_hwdb_list, src_xml, target_xml_name, remote_name, joystick_
     
     if hwdb_success:
         try:
-            os.system('systemd-hwdb update')
-            os.system('udevadm trigger')
+            refresh_hwdb(src_hwdb_list)
         except Exception as e:
             log(f"刷新 hwdb 失败: {e}", xbmc.LOGERROR, sound=True)
 
         sync_reload_keymaps()
         notification(f"已成功部署 {remote_name} 默认配置并加载 (Linux)", title='成功')
+        prompt_bt_reconnect_if_needed(src_hwdb_list, remote_name)
     else:
         sync_reload_keymaps()
         notification(f"按键映射已更新，但 hwdb 需手动处理", title='部分成功')
@@ -480,8 +670,7 @@ def clear_deployed_files(selected_path, remote_name):
                         log(f"清空 hwdb 文件失败 (可能无权限): {e}", xbmc.LOGERROR, sound=True)
 
             try:
-                os.system('systemd-hwdb update')
-                os.system('udevadm trigger')
+                refresh_hwdb(src_hwdb_list)
             except Exception as e:
                 log(f"刷新 hwdb 失败: {e}", xbmc.LOGERROR, sound=True)
 
@@ -606,6 +795,7 @@ def switch_to_remote(selected_path, remote_name):
             f.write('<?xml version="1.0" encoding="utf-8"?>\n<keymap>\n</keymap>\n')
     
     # Linux 下同时部署 hwdb
+    hwdb_deployed = False
     if xbmc.getCondVisibility('System.Platform.Linux') and src_hwdb_list:
         hwdb_dir = get_hwdb_dir()
         all_success = True
@@ -613,9 +803,9 @@ def switch_to_remote(selected_path, remote_name):
             if not deploy_hwdb(src_hwdb, hwdb_dir):
                 all_success = False
         if all_success:
+            hwdb_deployed = True
             try:
-                os.system('systemd-hwdb update')
-                os.system('udevadm trigger')
+                refresh_hwdb(src_hwdb_list)
             except Exception as e:
                 log(f"刷新 hwdb 失败: {e}", xbmc.LOGERROR, sound=True)
     
@@ -626,6 +816,8 @@ def switch_to_remote(selected_path, remote_name):
     
     sync_reload_keymaps()
     notification(f"已切换到 {remote_name}", title='成功')
+    if hwdb_deployed:
+        prompt_bt_reconnect_if_needed(src_hwdb_list, remote_name)
 
 def open_mapping_editor():
     keymaps_dir = get_keymaps_dir()
@@ -811,11 +1003,11 @@ def main():
                         hwdb_success = False
                 if hwdb_success:
                     try:
-                        os.system('systemd-hwdb update')
-                        os.system('udevadm trigger')
+                        refresh_hwdb(src_hwdb_list)
                     except Exception as e:
                         log(f"刷新 hwdb 失败: {e}", xbmc.LOGERROR, sound=True)
                     notification(f"仅加载了 hwdb 并刷新配置 (Linux)", title='成功')
+                    prompt_bt_reconnect_if_needed(src_hwdb_list, selected['name'])
                 else:
                     notification(f"hwdb 需手动处理", title='失败')
                     
@@ -853,8 +1045,7 @@ def main():
 
                         if cleared:
                             try:
-                                os.system('systemd-hwdb update')
-                                os.system('udevadm trigger')
+                                refresh_hwdb(src_hwdb_list)
                             except Exception as e:
                                 log(f"刷新 hwdb 失败: {e}", xbmc.LOGERROR, sound=True)
 

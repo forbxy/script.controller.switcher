@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Verify tag matches addon.xml version
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          tag_ver = tag[1:] if tag.startswith("v") else tag
+          addon_ver = ET.parse("addon.xml").getroot().get("version")
+          if tag_ver != addon_ver:
+              sys.exit(f"Tag {tag} does not match addon.xml version {addon_ver}")
+          print(f"Verified version: {addon_ver}")
+          PY
+
+      - name: Build addon zip
+        run: python3 build_package.py
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ZIP="dist/script.controller.switcher-${TAG#v}.zip"
+          test -f "${ZIP}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ZIP}" --clobber
+          else
+            gh release create "${TAG}" "${ZIP}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi
